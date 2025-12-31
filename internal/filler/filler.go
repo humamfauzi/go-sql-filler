@@ -16,7 +16,9 @@ type Config struct {
 	UseTransaction bool
 	PurgeTables    bool
 	BatchSize      int
-	UniqueRetries  int // Number of retries for unique constraint violations
+	UniqueRetries  int  // Number of retries for unique constraint violations
+	ShowProgress   bool // Show progress bars
+	Verbose        bool // Verbose output
 }
 
 // DefaultConfig returns the default filler configuration
@@ -26,6 +28,8 @@ func DefaultConfig() *Config {
 		PurgeTables:    false,
 		BatchSize:      500,
 		UniqueRetries:  5,
+		ShowProgress:   true,
+		Verbose:        false,
 	}
 }
 
@@ -39,11 +43,12 @@ type TableGenerator interface {
 
 // Filler is the main engine for filling databases with data
 type Filler struct {
-	db     *sql.DB
-	schema *introspect.Schema
-	tables map[string]TableGenerator
-	config *Config
-	dbType string // "postgres" or "mysql"
+	db       *sql.DB
+	schema   *introspect.Schema
+	tables   map[string]TableGenerator
+	config   *Config
+	dbType   string // "postgres" or "mysql"
+	progress *ProgressTracker
 }
 
 // NewFiller creates a new filler instance with validation
@@ -115,6 +120,19 @@ func (f *Filler) Fill(ctx context.Context) error {
 			AddContext("hint", "This usually indicates circular dependencies in foreign keys")
 	}
 
+	// Count registered tables
+	registeredCount := 0
+	for _, tableName := range tableOrder {
+		if _, exists := f.tables[tableName]; exists {
+			registeredCount++
+		}
+	}
+
+	// Initialize progress tracker if enabled
+	if f.config.ShowProgress {
+		f.progress = NewProgressTracker(registeredCount, f.config.Verbose)
+	}
+
 	// Start transaction if enabled
 	var tx *sql.Tx
 	if f.config.UseTransaction {
@@ -127,17 +145,26 @@ func (f *Filler) Fill(ctx context.Context) error {
 
 	// Purge tables if enabled (in reverse order)
 	if f.config.PurgeTables {
+		if f.config.Verbose {
+			fmt.Println("Purging tables...")
+		}
 		if err := f.purgeTables(ctx, tx, tableOrder); err != nil {
 			return err // Already wrapped in error type
 		}
 	}
 
 	// Setup all foreign key generators first
+	if f.config.Verbose {
+		fmt.Println("Setting up foreign key generators...")
+	}
 	if err := f.setupForeignKeyGenerators(ctx); err != nil {
 		return err // Already wrapped in error type
 	}
 
 	// Validate foreign key constraints
+	if f.config.Verbose {
+		fmt.Println("Validating foreign key constraints...")
+	}
 	if err := f.validateForeignKeys(); err != nil {
 		return err // Already wrapped in error type
 	}
@@ -164,6 +191,11 @@ func (f *Filler) Fill(ctx context.Context) error {
 		if err := tx.Commit(); err != nil {
 			return errors.NewTransactionError("failed to commit transaction", err)
 		}
+	}
+
+	// Finish progress tracking
+	if f.progress != nil {
+		f.progress.Finish()
 	}
 
 	return nil
@@ -275,6 +307,12 @@ func (f *Filler) fillTable(ctx context.Context, tx *sql.Tx, tableGen TableGenera
 	columns := tableGen.Columns()
 	generators := tableGen.Generators()
 
+	// Start progress tracking for this table
+	if f.progress != nil {
+		f.progress.StartTable(tableName, rowCount)
+		defer f.progress.FinishTable()
+	}
+
 	// Get table schema to filter out serial columns
 	table := introspect.GetTableByName(f.schema, tableName)
 	if table == nil {
@@ -312,6 +350,11 @@ func (f *Filler) fillTable(ctx context.Context, tx *sql.Tx, tableGen TableGenera
 		if err := f.insertBatch(ctx, tx, tableName, activeColumns, activeGenerators,
 			batchSize, uniqueTrackers); err != nil {
 			return err
+		}
+
+		// Update progress
+		if f.progress != nil {
+			f.progress.UpdateTable(batchSize)
 		}
 	}
 
