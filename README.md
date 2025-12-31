@@ -116,7 +116,7 @@ flowchart TD
     
     GenerateCode --> CreateFiles[Create Table Files<br/>with Generators]
     CreateFiles --> SmartMapping[Smart Type Mapping<br/>email → EmailGenerator<br/>int → IntGenerator]
-    SmartMapping --> CreateLoader[Create loader.go<br/>TableGenerators()]
+    SmartMapping --> CreateLoader[Create loader.go<br/>TableGenerators]
     
     CreateLoader --> UseGenerated[Use Generated Code<br/>in Your Program]
     
